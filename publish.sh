@@ -5,10 +5,13 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./publish.sh [--apply] <repo>...
+Usage: ./publish.sh [--apply] [--codeql] <repo>...
 
 Without --apply: scan only (dry-run), nothing is published.
 With --apply: publish and harden, but only if EVERY scan passes.
+With --codeql: also enable CodeQL default setup and, once the first analysis
+             exists, gate merges on its results. Run twice: the gate is only
+             added after an analysis, otherwise it blocks every merge.
 
 Env:
   OWNER    repository owner (default: the user authenticated in gh)
@@ -19,7 +22,14 @@ EOF
 [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && { usage; exit 0; }
 
 APPLY=0
-[[ "${1:-}" == "--apply" ]] && { APPLY=1; shift; }
+CODEQL=0
+while [[ "${1:-}" == -* ]]; do
+  case "$1" in
+    --apply)  APPLY=1;  shift ;;
+    --codeql) CODEQL=1; shift ;;
+    *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
 (( $# )) || { usage >&2; exit 2; }
 
 command -v gh       >/dev/null || { echo "missing: gh" >&2; exit 2; }
@@ -64,6 +74,25 @@ cat >"$WORK/tags.json" <<'JSON'
   "rules": [
     { "type": "deletion" },
     { "type": "non_fast_forward" }
+  ]
+}
+JSON
+
+cat >"$WORK/codeql.json" <<'JSON'
+{
+  "name": "require-codeql",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+  "rules": [
+    { "type": "code_scanning", "parameters": {
+      "code_scanning_tools": [
+        { "tool": "CodeQL",
+          "security_alerts_threshold": "high_or_higher",
+          "alerts_threshold": "errors" }
+      ]
+    }}
   ]
 }
 JSON
@@ -125,4 +154,19 @@ for repo in "$@"; do
 
   ensure_ruleset "$full" protect-default "$WORK/branch.json"
   ensure_ruleset "$full" protect-tags    "$WORK/tags.json"
+
+  if (( CODEQL )); then
+    if ! gh api -X PATCH "repos/$full/code-scanning/default-setup" \
+         -f state=configured >/dev/null 2>&1; then
+      echo "   ! $full (could not enable CodeQL default setup)"; continue
+    fi
+    br=$(gh api "repos/$full" --jq .default_branch)
+    runs=$(gh api "repos/$full/code-scanning/analyses?ref=$br&tool_name=CodeQL" \
+             --jq 'length' 2>/dev/null || echo 0)
+    if [[ "${runs:-0}" -gt 0 ]]; then
+      ensure_ruleset "$full" require-codeql "$WORK/codeql.json"
+    else
+      echo "   ~ $full (CodeQL on; rerun --codeql after the first scan)"
+    fi
+  fi
 done

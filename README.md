@@ -32,8 +32,9 @@ outside the clone temp dir and the report cache.
 ## Usage
 
 ```bash
-./publish.sh repo-a repo-b repo-c    # dry-run: scan only
-./publish.sh --apply repo-a repo-b   # publish, if phase 1 passes
+./publish.sh repo-a repo-b repo-c              # dry-run: scan only
+./publish.sh --apply repo-a repo-b             # publish, if phase 1 passes
+./publish.sh --apply --codeql repo-a           # publish + CodeQL merge gate
 ```
 
 `OWNER` defaults to the authenticated user (`gh api user --jq .login`). To publish to an
@@ -59,6 +60,7 @@ Two phases, on purpose:
    - enables private vulnerability reporting, Dependabot alerts and security updates
    - deletes the branch after merge
    - creates the `protect-default` and `protect-tags` rulesets
+   - with `--codeql`, enables CodeQL and adds the `require-codeql` gate once an analysis exists
 
 The ruleset targets the default branch (`~DEFAULT_BRANCH`, so it works for `main`,
 `master` and anything else):
@@ -78,20 +80,45 @@ A second ruleset, `protect-tags`, blocks deletion and force push on `refs/tags/*
 declaring a check that does not exist blocks merges forever. Add it per repository once
 CI exists.
 
+## Optional: CodeQL merge gate (`--codeql`)
+
+Code scanning is free for public repositories. With `--codeql`, the script enables CodeQL
+default setup and gates merges on its results.
+
+It takes **two runs**, on purpose:
+
+```bash
+./publish.sh --apply --codeql repo-a   # enables CodeQL, prints "rerun after the first scan"
+# wait for the first analysis to finish on the default branch
+./publish.sh --apply --codeql repo-a   # adds the require-codeql ruleset
+```
+
+The second run only creates the `require-codeql` ruleset once at least one CodeQL analysis
+exists for the default branch. Adding it earlier would block every merge, because the rule
+also fails when the tool "is not configured" or "analysis is still in progress".
+
+The rule blocks a merge when CodeQL reports a security alert of `high` or `critical`, or an
+error-level finding. Lower severities stay advisory.
+
+Language support: C/C++, C#, Go, Java/Kotlin, JavaScript/TypeScript, Python, Ruby, Rust,
+Swift and GitHub Actions workflows. A repository with none of those simply does not run any
+scan and uses no Actions minutes, so enabling it everywhere is safe.
+
 ## Gates deliberately left out
 
 | Gate | Why not |
 |---|---|
 | `required_status_checks` | blocks merges when the named check does not exist yet; add once CI exists |
-| `code_scanning` (CodeQL) | free for public repos, but needs default setup enabled first |
 | `required_signatures` | only worth it if you actually sign commits |
 | `required_linear_history` | forces squash/rebase, a preference rather than safety |
 | `creation` / `update` | blocks legitimate branch work and PR merges |
 | push rulesets (`max_file_size`, `file_path_restriction`, …) | private/internal only, unavailable on public repos |
 | `merge_queue` | public repos owned by an organization only |
 
-`code_scanning` is the strongest addition once CodeQL default setup is enabled, which is
-free for public repositories: it blocks merges while alerts above the threshold exist.
+`code_scanning` lives behind `--codeql` because it needs a first analysis to exist.
+GitHub also has a public-preview rule, "Require secret scanning alerts are resolved", which
+blocks a merge when the PR introduces an open secret scanning alert — worth enabling by hand
+once it leaves preview.
 
 ## What this script does not do
 
