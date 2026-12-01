@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# publish.sh — publish GitHub repos with a history scan and a ruleset.
+# publish.sh — publish GitHub repos with a history scan and a safe baseline.
 # Usage: ./publish.sh [--apply] <repo>...
 set -euo pipefail
 
@@ -8,11 +8,11 @@ usage() {
 Usage: ./publish.sh [--apply] <repo>...
 
 Without --apply: scan only (dry-run), nothing is published.
-With --apply: publish and apply the ruleset, but only if EVERY scan passes.
+With --apply: publish and harden, but only if EVERY scan passes.
 
 Env:
   OWNER    repository owner (default: the user authenticated in gh)
-  REPORTS  report directory (default: ./gitleaks-reports)
+  REPORTS  report directory (default: $XDG_CACHE_HOME/github-publish/reports)
 EOF
 }
 
@@ -27,12 +27,12 @@ command -v gitleaks >/dev/null || { echo "missing: gitleaks (brew install gitlea
 gh auth status >/dev/null 2>&1  || { echo "run: gh auth login" >&2; exit 2; }
 
 OWNER="${OWNER:-$(gh api user --jq .login)}"
-REPORTS="${REPORTS:-./gitleaks-reports}"
+REPORTS="${REPORTS:-${XDG_CACHE_HOME:-$HOME/.cache}/github-publish/reports}"
 
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$REPORTS"
 
-cat >"$WORK/ruleset.json" <<'JSON'
+cat >"$WORK/branch.json" <<'JSON'
 {
   "name": "protect-default",
   "target": "branch",
@@ -53,6 +53,30 @@ cat >"$WORK/ruleset.json" <<'JSON'
   ]
 }
 JSON
+
+cat >"$WORK/tags.json" <<'JSON'
+{
+  "name": "protect-tags",
+  "target": "tag",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": { "ref_name": { "include": ["refs/tags/*"], "exclude": [] } },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" }
+  ]
+}
+JSON
+
+ensure_ruleset() {
+  local full="$1" name="$2" file="$3"
+  if gh api "repos/$full/rulesets" --jq '.[].name' | grep -qx "$name"; then
+    echo "   = $full ($name exists)"
+  else
+    gh api -X POST "repos/$full/rulesets" --input "$file" >/dev/null
+    echo "   + $full ($name)"
+  fi
+}
 
 echo "== phase 1: history scan ($OWNER)"
 failed=()
@@ -84,14 +108,21 @@ for repo in "$@"; do
   if [[ "$vis" != "public" ]]; then
     gh repo edit "$full" --visibility public --accept-visibility-change-consequences
   fi
+
+  # secrets: public repos get secret scanning automatically; push protection is opt-in
   gh api -X PATCH "repos/$full" \
     -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled' >/dev/null || true
+  # forks can now open PRs that run workflows: require approval for every outside contributor
+  gh api -X PUT "repos/$full/actions/permissions/fork-pr-contributor-approval" \
+    -f approval_policy=all_external_contributors >/dev/null || true
   gh api -X PUT "repos/$full/actions/permissions/workflow" \
     -f default_workflow_permissions=read >/dev/null || true
-  if gh api "repos/$full/rulesets" --jq '.[].name' | grep -qx protect-default; then
-    echo "   = $full"
-  else
-    gh api -X POST "repos/$full/rulesets" --input "$WORK/ruleset.json" >/dev/null
-    echo "   + $full"
-  fi
+  # free for public repos
+  gh api -X PUT "repos/$full/private-vulnerability-reporting" >/dev/null || true
+  gh api -X PUT "repos/$full/vulnerability-alerts" >/dev/null || true
+  gh api -X PUT "repos/$full/automated-security-fixes" >/dev/null || true
+  gh api -X PATCH "repos/$full" -F delete_branch_on_merge=true >/dev/null || true
+
+  ensure_ruleset "$full" protect-default "$WORK/branch.json"
+  ensure_ruleset "$full" protect-tags    "$WORK/tags.json"
 done

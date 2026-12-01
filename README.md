@@ -14,6 +14,21 @@ gh auth login
 gh auth setup-git   # required to clone private repositories
 ```
 
+## Install
+
+Run it from the checkout, or put it on your `PATH`:
+
+```bash
+install -m 755 publish.sh ~/.local/bin/publish
+```
+
+Then `publish repo-a repo-b` works from any directory. Reports go to
+`$XDG_CACHE_HOME/github-publish/reports` (default `~/.cache/github-publish/reports`), so
+nothing is written into the current directory.
+
+Everything the script needs is on `PATH`: no relative paths, no config file, no state
+outside the clone temp dir and the report cache.
+
 ## Usage
 
 ```bash
@@ -39,8 +54,11 @@ Two phases, on purpose:
 2. **Publish.** Runs only if phase 1 passed in full. For each repository:
    - `gh repo edit --visibility public`
    - enables secret scanning push protection
+   - requires approval for workflows from every outside contributor
    - sets `default_workflow_permissions=read` for Actions
-   - creates the `protect-default` ruleset
+   - enables private vulnerability reporting, Dependabot alerts and security updates
+   - deletes the branch after merge
+   - creates the `protect-default` and `protect-tags` rulesets
 
 The ruleset targets the default branch (`~DEFAULT_BRANCH`, so it works for `main`,
 `master` and anything else):
@@ -53,10 +71,27 @@ The ruleset targets the default branch (`~DEFAULT_BRANCH`, so it works for `main
 | `required_approving_review_count: 0` | you can still merge on your own |
 | `required_review_thread_resolution` | comments must be resolved |
 
+A second ruleset, `protect-tags`, blocks deletion and force push on `refs/tags/*`.
+
 `0` approvals is intentional: GitHub does not allow approving your own PR, and requiring
 1 would lock a solo repository. `required_status_checks` is **not** in the baseline —
 declaring a check that does not exist blocks merges forever. Add it per repository once
 CI exists.
+
+## Gates deliberately left out
+
+| Gate | Why not |
+|---|---|
+| `required_status_checks` | blocks merges when the named check does not exist yet; add once CI exists |
+| `code_scanning` (CodeQL) | free for public repos, but needs default setup enabled first |
+| `required_signatures` | only worth it if you actually sign commits |
+| `required_linear_history` | forces squash/rebase, a preference rather than safety |
+| `creation` / `update` | blocks legitimate branch work and PR merges |
+| push rulesets (`max_file_size`, `file_path_restriction`, …) | private/internal only, unavailable on public repos |
+| `merge_queue` | public repos owned by an organization only |
+
+`code_scanning` is the strongest addition once CodeQL default setup is enabled, which is
+free for public repositories: it blocks merges while alerts above the threshold exist.
 
 ## What this script does not do
 
@@ -64,8 +99,10 @@ CI exists.
   my resume".
 - **It does not undo.** Publishing is practically irreversible: anyone can clone within
   seconds.
-- **It does not cover fork PRs.** The local clone has no `refs/pull/*`. Since the
-  repository was private, those PRs came from trusted collaborators.
+- **It does not check issues, pull request comments, wikis or Actions logs.** Going public
+  exposes that content too; anything ever pasted into a PR, issue or workflow log becomes
+  readable.
+- **It does not scan `refs/pull/*`.** The local clone does not have them.
 - **It does not replace human review.** A clean gitleaks run can still contain an ID
   number, an address, a client name or third-party content.
 
@@ -116,3 +153,17 @@ rg -n --hidden -g '!.git' \
 
 None of them catches the most important case: "this file is my resume". That is human
 judgement, which is why the checklist exists.
+
+## Similar projects
+
+- [B0yko/go-public](https://github.com/B0yko/go-public) — scans every ref and blob, builds
+  a clean export, never pushes. Much deeper than this script; use it when the history
+  itself has to be sanitised.
+- [takuan1017/repo-public-audit](https://github.com/takuan1017/repo-public-audit) —
+  pre-publication checklist CLI.
+- [herakles-dev/opensource-pipeline](https://github.com/herakles-dev/opensource-pipeline) —
+  seven scan categories with a PASS/FAIL/WARN verdict.
+- [step-security/secure-repo](https://github.com/step-security/secure-repo) — hardens
+  Actions through a pull request.
+- [ossf/scorecard](https://github.com/ossf/scorecard) — scores repository posture; its
+  Branch-Protection check is a good benchmark for the ruleset above.
