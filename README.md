@@ -6,6 +6,9 @@ protection, read-only Actions and a ruleset on the default branch.
 
 Without `--apply` nothing is published. The default is dry-run.
 
+If the history itself needs rewriting, this is the wrong tool — see
+[How this differs from go-public](#how-this-differs-from-go-public).
+
 ## Requirements
 
 ```bash
@@ -44,7 +47,7 @@ organization:
 OWNER=my-org ./publish.sh --apply repo1 repo2
 ```
 
-gitleaks reports are written to `./gitleaks-reports/<repo>.json` (override with `REPORTS=...`).
+gitleaks reports go to the report cache (override with `REPORTS=...`).
 
 ## How it works
 
@@ -61,6 +64,10 @@ Two phases, on purpose:
    - deletes the branch after merge
    - creates the `protect-default` and `protect-tags` rulesets
    - with `--codeql`, enables CodeQL and adds the `require-codeql` gate once an analysis exists
+
+A failure in phase 2 never aborts the run. By then the repository is already public, so
+stopping would leave it half-hardened with no report. Instead the script keeps going, prints
+every step that failed, and exits non-zero listing the repositories that need attention.
 
 The ruleset targets the default branch (`~DEFAULT_BRANCH`, so it works for `main`,
 `master` and anything else):
@@ -181,6 +188,18 @@ rg -n --hidden -g '!.git' \
 None of them catches the most important case: "this file is my resume". That is human
 judgement, which is why the checklist exists.
 
+## How this differs from go-public
+
+[go-public](https://github.com/B0yko/go-public) answers a different question. It audits
+every ref and blob, builds a fix plan, and exports a clean copy with rewritten history and
+stripped metadata. It is the right tool when the history itself has to be sanitised.
+
+This script never rewrites anything. It answers a narrower question: *can I flip the
+switch on this repository as it is, and is it protected afterwards?* — history scan,
+visibility, hardening, in one idempotent pass.
+
+Use go-public when the answer is no. Use this when the answer is yes.
+
 ## Similar projects
 
 - [B0yko/go-public](https://github.com/B0yko/go-public) — scans every ref and blob, builds
@@ -194,3 +213,16 @@ judgement, which is why the checklist exists.
   Actions through a pull request.
 - [ossf/scorecard](https://github.com/ossf/scorecard) — scores repository posture; its
   Branch-Protection check is a good benchmark for the ruleset above.
+
+## Development
+
+```bash
+bash test/smoke.sh    # syntax, ruleset JSON, flag parsing
+bash test/phase2.sh   # phase 2 error handling, with stubbed git/gh/gitleaks
+```
+
+CI runs both plus `shellcheck -S warning`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

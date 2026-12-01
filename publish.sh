@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # publish.sh — publish GitHub repos with a history scan and a safe baseline.
-# Usage: ./publish.sh [--apply] <repo>...
+# Usage: ./publish.sh [--apply] [--codeql] <repo>...
 set -euo pipefail
 
 usage() {
@@ -97,14 +97,33 @@ cat >"$WORK/codeql.json" <<'JSON'
 }
 JSON
 
-ensure_ruleset() {
-  local full="$1" name="$2" file="$3"
-  if gh api "repos/$full/rulesets" --jq '.[].name' | grep -qx "$name"; then
-    echo "   = $full ($name exists)"
-  else
-    gh api -X POST "repos/$full/rulesets" --input "$file" >/dev/null
-    echo "   + $full ($name)"
+# Collected per repository in phase 2. Never aborts the run: a published repo
+# that failed to harden is worse than one that was never touched, so every
+# failure has to be reported instead of swallowed.
+errs=()
+
+try() { # try <label> <cmd...>
+  local label="$1"; shift
+  "$@" >/dev/null 2>&1 || errs+=("$label")
+  return 0
+}
+
+ensure_ruleset() { # ensure_ruleset <owner/repo> <name> <file>
+  local full="$1" name="$2" file="$3" existing
+  if ! existing=$(gh api "repos/$full/rulesets" --jq '.[].name' 2>/dev/null); then
+    errs+=("ruleset $name: cannot list")
+    return 0
   fi
+  if printf '%s\n' "$existing" | grep -qx "$name"; then
+    echo "     = $name"
+    return 0
+  fi
+  if gh api -X POST "repos/$full/rulesets" --input "$file" >/dev/null 2>&1; then
+    echo "     + $name"
+  else
+    errs+=("ruleset $name: create failed")
+  fi
+  return 0
 }
 
 echo "== phase 1: history scan ($OWNER)"
@@ -131,42 +150,76 @@ fi
 
 echo
 echo "== phase 2: publish + harden"
+ok=(); bad=()
 for repo in "$@"; do
   full="$OWNER/$repo"
-  vis=$(gh api "repos/$full" --jq .visibility)
+  errs=()
+  echo "   $full"
+
+  if ! vis=$(gh api "repos/$full" --jq .visibility 2>/dev/null); then
+    errs+=("cannot read repository")
+    printf '     ! %s\n' "${errs[@]}"; bad+=("$repo"); continue
+  fi
   if [[ "$vis" != "public" ]]; then
-    gh repo edit "$full" --visibility public --accept-visibility-change-consequences
+    if gh repo edit "$full" --visibility public \
+         --accept-visibility-change-consequences >/dev/null 2>&1; then
+      echo "     + visibility public"
+    else
+      errs+=("could not change visibility")
+      printf '     ! %s\n' "${errs[@]}"; bad+=("$repo"); continue
+    fi
   fi
 
-  # secrets: public repos get secret scanning automatically; push protection is opt-in
-  gh api -X PATCH "repos/$full" \
-    -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled' >/dev/null || true
-  # forks can now open PRs that run workflows: require approval for every outside contributor
-  gh api -X PUT "repos/$full/actions/permissions/fork-pr-contributor-approval" \
-    -f approval_policy=all_external_contributors >/dev/null || true
-  gh api -X PUT "repos/$full/actions/permissions/workflow" \
-    -f default_workflow_permissions=read >/dev/null || true
-  # free for public repos
-  gh api -X PUT "repos/$full/private-vulnerability-reporting" >/dev/null || true
-  gh api -X PUT "repos/$full/vulnerability-alerts" >/dev/null || true
-  gh api -X PUT "repos/$full/automated-security-fixes" >/dev/null || true
-  gh api -X PATCH "repos/$full" -F delete_branch_on_merge=true >/dev/null || true
+  # public repos get secret scanning automatically; push protection is opt-in
+  try "push protection" gh api -X PATCH "repos/$full" \
+    -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled'
+  # forks can now open PRs that run workflows: approval for every outside contributor
+  try "fork PR approval" gh api -X PUT \
+    "repos/$full/actions/permissions/fork-pr-contributor-approval" \
+    -f approval_policy=all_external_contributors
+  try "actions read-only token" gh api -X PUT \
+    "repos/$full/actions/permissions/workflow" \
+    -f default_workflow_permissions=read
+  try "private vulnerability reporting" gh api -X PUT \
+    "repos/$full/private-vulnerability-reporting"
+  try "dependabot alerts" gh api -X PUT "repos/$full/vulnerability-alerts"
+  try "dependabot security updates" gh api -X PUT "repos/$full/automated-security-fixes"
+  try "delete branch on merge" gh api -X PATCH "repos/$full" -F delete_branch_on_merge=true
 
   ensure_ruleset "$full" protect-default "$WORK/branch.json"
   ensure_ruleset "$full" protect-tags    "$WORK/tags.json"
 
   if (( CODEQL )); then
-    if ! gh api -X PATCH "repos/$full/code-scanning/default-setup" \
+    if gh api -X PATCH "repos/$full/code-scanning/default-setup" \
          -f state=configured >/dev/null 2>&1; then
-      echo "   ! $full (could not enable CodeQL default setup)"; continue
-    fi
-    br=$(gh api "repos/$full" --jq .default_branch)
-    runs=$(gh api "repos/$full/code-scanning/analyses?ref=$br&tool_name=CodeQL" \
-             --jq 'length' 2>/dev/null || echo 0)
-    if [[ "${runs:-0}" -gt 0 ]]; then
-      ensure_ruleset "$full" require-codeql "$WORK/codeql.json"
+      br=$(gh api "repos/$full" --jq .default_branch 2>/dev/null || echo "")
+      if [[ -z "$br" ]]; then
+        errs+=("codeql: cannot read default branch")
+      elif ! runs=$(gh api "repos/$full/code-scanning/analyses?ref=$br&tool_name=CodeQL" \
+                      --jq 'length' 2>/dev/null); then
+        errs+=("codeql: cannot list analyses")
+      elif [[ "$runs" -gt 0 ]]; then
+        ensure_ruleset "$full" require-codeql "$WORK/codeql.json"
+      else
+        echo "     ~ codeql on, rerun --codeql after the first scan"
+      fi
     else
-      echo "   ~ $full (CodeQL on; rerun --codeql after the first scan)"
+      errs+=("codeql: could not enable default setup")
     fi
   fi
+
+  if (( ${#errs[@]} )); then
+    printf '     ! %s\n' "${errs[@]}" >&2
+    bad+=("$repo")
+  else
+    ok+=("$repo")
+  fi
 done
+
+echo
+if (( ${#bad[@]} )); then
+  printf 'failed to harden: %s\n' "${bad[*]}" >&2
+  echo "these repositories are PUBLIC but incomplete. fix and rerun." >&2
+  exit 1
+fi
+echo "done: ${#ok[@]} repositories published and hardened"
