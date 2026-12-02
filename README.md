@@ -107,6 +107,11 @@ also fails when the tool "is not configured" or "analysis is still in progress".
 The rule blocks a merge when CodeQL reports a security alert of `high` or `critical`, or an
 error-level finding. Lower severities stay advisory.
 
+Pull requests opened **before** that first analysis stay blocked with "Code scanning is
+waiting for results from CodeQL": the rule wants an analysis for the PR's head commit and
+CodeQL only scans on push, never retroactively. Push any commit to the branch — an empty one
+works and disappears on squash merge — to trigger the scan.
+
 Language support: C/C++, C#, Go, Java/Kotlin, JavaScript/TypeScript, Python, Ruby, Rust,
 Swift and GitHub Actions workflows. A repository with none of those simply does not run any
 scan and uses no Actions minutes, so enabling it everywhere is safe.
