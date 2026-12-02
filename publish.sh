@@ -108,6 +108,26 @@ try() { # try <label> <cmd...>
   return 0
 }
 
+# codeql_ready <owner/repo> <ref>
+# 0 = analyses exist, 1 = none yet (the API answers 404 "no analysis found"),
+# 2 = real failure. The distinction matters: 1 means "rerun later", 2 means the
+# repo is not hardened and the run has to fail.
+codeql_ready() {
+  local out code body flat
+  out=$(gh api --include \
+    "repos/$1/code-scanning/analyses?ref=$2&tool_name=CodeQL" 2>/dev/null) || true
+  code=$(printf '%s\n' "$out" | head -n1 | awk '{print $2}')
+  case "$code" in
+    404) return 1 ;;
+    200) ;;
+    *)   return 2 ;;
+  esac
+  # body follows the blank line that ends the headers; "[]" means no analyses
+  body=$(printf '%s\n' "$out" | awk '{sub(/\r$/,"")} !f && $0=="" {f=1; next} f')
+  flat="${body//[[:space:]]/}"
+  [[ "$flat" != "[]" ]]
+}
+
 ensure_ruleset() { # ensure_ruleset <owner/repo> <name> <file>
   local full="$1" name="$2" file="$3" existing
   if ! existing=$(gh api "repos/$full/rulesets" --jq '.[].name' 2>/dev/null); then
@@ -195,13 +215,15 @@ for repo in "$@"; do
       br=$(gh api "repos/$full" --jq .default_branch 2>/dev/null || echo "")
       if [[ -z "$br" ]]; then
         errs+=("codeql: cannot read default branch")
-      elif ! runs=$(gh api "repos/$full/code-scanning/analyses?ref=$br&tool_name=CodeQL" \
-                      --jq 'length' 2>/dev/null); then
-        errs+=("codeql: cannot list analyses")
-      elif [[ "$runs" -gt 0 ]]; then
-        ensure_ruleset "$full" require-codeql "$WORK/codeql.json"
       else
-        echo "     ~ codeql on, rerun --codeql after the first scan"
+        rc=0; codeql_ready "$full" "$br" || rc=$?
+        if (( rc == 2 )); then
+          errs+=("codeql: cannot list analyses")
+        elif (( rc == 0 )); then
+          ensure_ruleset "$full" require-codeql "$WORK/codeql.json"
+        else
+          echo "     ~ codeql on, rerun --codeql after the first scan"
+        fi
       fi
     else
       errs+=("codeql: could not enable default setup")
